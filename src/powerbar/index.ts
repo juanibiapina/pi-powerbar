@@ -135,6 +135,12 @@ export default function createExtension(pi: ExtensionAPI): void {
 		refresh();
 	}
 
+	/** Poll one settings file; returns a cleanup function. */
+	function pollSettingsFile(path: string, cwd: string): () => void {
+		watchFile(path, { interval: 1000, persistent: false }, () => reloadSettings(cwd));
+		return () => unwatchFile(path);
+	}
+
 	/** Watch one settings file; returns a cleanup function (or undefined when unwatchable). */
 	function watchSettingsFile(path: string, cwd: string): (() => void) | undefined {
 		// Prefer native event-driven watching of the containing directory with a
@@ -143,19 +149,27 @@ export default function createExtension(pi: ExtensionAPI): void {
 			const dir = dirname(path);
 			const name = basename(path);
 			let debounceTimer: NodeJS.Timeout | undefined;
+			let stopPolling: (() => void) | undefined;
 			const watcher = watch(dir, { persistent: false }, (_event, filename) => {
 				if (filename !== name) return;
 				if (debounceTimer) clearTimeout(debounceTimer);
 				debounceTimer = setTimeout(() => reloadSettings(cwd), 250);
 			});
+			// Native watching can also fail after it starts, such as EMFILE in a sandbox
+			// without file event access: switch to polling instead of crashing pi.
+			watcher.on("error", () => {
+				if (debounceTimer) clearTimeout(debounceTimer);
+				watcher.close();
+				stopPolling ??= pollSettingsFile(path, cwd);
+			});
 			return () => {
 				if (debounceTimer) clearTimeout(debounceTimer);
 				watcher.close();
+				stopPolling?.();
 			};
 		} catch {
 			// Native watching unavailable (unsupported filesystem): fall back to polling.
-			watchFile(path, { interval: 1000, persistent: false }, () => reloadSettings(cwd));
-			return () => unwatchFile(path);
+			return pollSettingsFile(path, cwd);
 		}
 	}
 
